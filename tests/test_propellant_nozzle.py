@@ -14,6 +14,7 @@ from srm_1d.nozzle import (
     Nozzle, exit_pressure_from_expansion_ratio,
     ideal_thrust_coefficient, compute_thrust_isp,
     compute_thrust_history, compute_motor_performance,
+    _throat_aspect_loss,
 )
 
 
@@ -182,6 +183,64 @@ class TestThroatEvolution:
         # Expected: dD = 2 × 0.1e-6 × 5.0 × 4.0 = 4.0e-6 m
         expected_D = 0.020 + 4.0e-6
         assert Dt[-1] == pytest.approx(expected_D, rel=0.01)
+
+
+@pytest.mark.parametrize('history', ['fixed', 'evolving', 'float32', 'missing', 'short'])
+def test_motor_performance_throat_history(history, monkeypatch):
+    nozzle = Nozzle(D_throat=0.020, D_exit=0.041, throat_length=0.0095,
+                    erosion_coeff=0.1, slag_coeff=1e-5)
+    prop = make_hasegawa_propellant_1()
+    time = np.array([0.0, 0.1, 0.3, 0.31, 0.50])
+    pressure = np.array([0.0, 1.2e6, 6e6, 4e6, 9e3])
+    result = {'time': time, 'P_head': pressure, 'P_ambient': 94000.0}
+    if history == 'fixed':
+        result['D_throat'] = np.full_like(time, nozzle.D_throat)
+    elif history == 'evolving':
+        result['D_throat'] = np.array([0.020, 0.022, 0.021, 0.019, 0.018])
+    elif history == 'float32':
+        result['D_throat'] = np.array([0.020, 0.022, 0.021, 0.019, 0.018], dtype=np.float32)
+    elif history == 'short':
+        result['D_throat'] = np.array([0.017])
+
+    has_history = history in ('fixed', 'evolving', 'float32')
+    if has_history:
+        def reject_reconstruction(*args):
+            pytest.fail('A supplied throat history should skip reconstruction')
+
+        monkeypatch.setattr('srm_1d.nozzle.compute_thrust_history', reject_reconstruction)
+
+    perf = compute_motor_performance(result, nozzle, prop)
+    tab = prop.representative_tab()
+    div_loss, skin_loss = nozzle.divergence_losses(), nozzle.skin_losses()
+    if has_history:
+        expected_throats = result['D_throat']
+        assert perf['D_throat'] is expected_throats
+        exit_area = np.pi / 4.0 * nozzle.D_exit ** 2
+        expected_samples = []
+        for p, diameter in zip(pressure, expected_throats):
+            area = np.pi / 4.0 * diameter * diameter
+            expected_samples.append(compute_thrust_isp(
+                p, tab.gamma, exit_area / area, div_loss, nozzle.efficiency,
+                _throat_aspect_loss(nozzle.throat_length, diameter), skin_loss,
+                area, result['P_ambient'], 9.80665, perf['c_star'],
+            ))
+        expected = np.transpose(expected_samples)
+    else:
+        *expected, expected_throats = compute_thrust_history(
+            time, pressure, len(time), tab.gamma, nozzle.D_throat, nozzle.D_exit,
+            nozzle.erosion_coeff, nozzle.slag_coeff, div_loss, nozzle.efficiency,
+            nozzle.throat_length, skin_loss, result['P_ambient'], perf['c_star'], 9.80665,
+        )
+
+    for key, values in zip(('thrust', 'C_F', 'Isp', 'P_exit'), expected):
+        np.testing.assert_array_equal(perf[key], values)
+    np.testing.assert_array_equal(perf['D_throat'], expected_throats)
+    thrust = expected[0]
+    expected_impulse = sum(
+        0.5 * (thrust[i] + thrust[i + 1]) * (time[i + 1] - time[i])
+        for i in range(len(time) - 1)
+    )
+    assert perf['total_impulse'] == expected_impulse
 
 
 class TestSummaryDict:

@@ -339,8 +339,6 @@ def compute_thrust_history(
     A_exit = PI / 4.0 * D_exit * D_exit
 
     D_t = D_throat_initial
-    D_throat_arr[0] = D_t
-
     for i in range(N_points):
         P = P_head_arr[i]
         P_MPa = P / 1e6
@@ -354,7 +352,7 @@ def compute_thrust_history(
                 s_rate = 0.0
             D_t = D_t + 2.0 * (e_rate - s_rate) * dt
             D_t = max(D_t, 1e-6)
-            D_throat_arr[i] = D_t
+        D_throat_arr[i] = D_t
 
         A_t = PI / 4.0 * D_t * D_t
         eps = A_exit / A_t
@@ -367,6 +365,44 @@ def compute_thrust_history(
         )
 
     return thrust, C_F, Isp, P_exit, D_throat_arr
+
+
+def _thrust_from_throat_history(
+    P_head_arr, D_throat_arr, gamma, A_exit,
+    div_loss, efficiency, throat_length, skin_loss, P_ambient, c_star, g0,
+):
+    """Evaluate thrust and delivered performance using the solver's diameters."""
+    n_points = len(D_throat_arr)
+    thrust = np.empty(n_points)
+    C_F = np.empty(n_points)
+    Isp = np.empty(n_points)
+    P_exit = np.empty(n_points)
+
+    for i in range(n_points):
+        D_t = D_throat_arr[i]
+        A_t = np.pi / 4.0 * D_t * D_t
+        throat_loss = _throat_aspect_loss(throat_length, D_t)
+        thrust[i], C_F[i], Isp[i], P_exit[i] = compute_thrust_isp(
+            P_head_arr[i], gamma, A_exit / A_t,
+            div_loss, efficiency, throat_loss, skin_loss,
+            A_t, P_ambient, g0, c_star,
+        )
+
+    return thrust, C_F, Isp, P_exit
+
+
+_thrust_from_float64_throat_history = njit(cache=True, boundscheck=True, error_model='numpy')(
+    _thrust_from_throat_history
+)
+
+
+@njit(cache=True)
+def _integrate_impulse(thrust, time_arr):
+    """Sum trapezoids in time order to preserve the running sum's rounding."""
+    total_impulse = 0.0
+    for i in range(len(thrust) - 1):
+        total_impulse += 0.5 * (thrust[i] + thrust[i + 1]) * (time_arr[i + 1] - time_arr[i])
+    return total_impulse
 
 
 # ================================================================
@@ -412,35 +448,30 @@ def compute_motor_performance(result, nozzle, propellant, P_ambient=None):
     div_loss = nozzle.divergence_losses()
     skin_loss = nozzle.skin_losses()
 
-    thrust, C_F, Isp, P_exit, D_throat_arr = compute_thrust_history(
-        time_arr, P_arr, N,
-        gamma, nozzle.D_throat, nozzle.D_exit,
-        nozzle.erosion_coeff, nozzle.slag_coeff,
-        div_loss, nozzle.efficiency, nozzle.throat_length, skin_loss,
-        P_ambient, c_star, g0,
-    )
-
-    # If the simulation already computed a throat history (because
-    # erosion/slag was active during the sim), use that — it's what
-    # actually drove the nozzle BC.
+    # Prefer the throat history that drove the simulation's nozzle boundary.
     if 'D_throat' in sc and len(sc['D_throat']) == N:
         D_throat_arr = sc['D_throat']
-        PI = 3.141592653589793
-        A_exit_val = PI / 4.0 * nozzle.D_exit ** 2
-        for i in range(N):
-            D_t = D_throat_arr[i]
-            A_t = PI / 4.0 * D_t * D_t
-            eps = A_exit_val / A_t
-            throat_loss = _throat_aspect_loss(nozzle.throat_length, D_t)
-            thrust[i], C_F[i], Isp[i], P_exit[i] = compute_thrust_isp(
-                P_arr[i], gamma, eps,
-                div_loss, nozzle.efficiency, throat_loss, skin_loss,
-                A_t, P_ambient, g0, c_star,
-            )
+        A_exit = np.pi / 4.0 * nozzle.D_exit ** 2
+        # The solver emits float64 diameters. Retain NumPy's scalar promotion
+        # rules for callers supplying histories in other dtypes.
+        evaluate_history = _thrust_from_throat_history
+        if D_throat_arr.dtype == np.float64:
+            evaluate_history = _thrust_from_float64_throat_history
+        thrust, C_F, Isp, P_exit = evaluate_history(
+            P_arr, D_throat_arr, gamma, A_exit,
+            div_loss, nozzle.efficiency, nozzle.throat_length, skin_loss,
+            P_ambient, c_star, g0,
+        )
+    else:
+        thrust, C_F, Isp, P_exit, D_throat_arr = compute_thrust_history(
+            time_arr, P_arr, N,
+            gamma, nozzle.D_throat, nozzle.D_exit,
+            nozzle.erosion_coeff, nozzle.slag_coeff,
+            div_loss, nozzle.efficiency, nozzle.throat_length, skin_loss,
+            P_ambient, c_star, g0,
+        )
 
-    total_impulse = 0.0
-    for i in range(N - 1):
-        total_impulse += 0.5 * (thrust[i] + thrust[i + 1]) * (time_arr[i + 1] - time_arr[i])
+    total_impulse = _integrate_impulse(thrust, time_arr)
 
     peak_thrust = np.max(thrust) if N > 0 else 0.0
     threshold = 0.05 * peak_thrust

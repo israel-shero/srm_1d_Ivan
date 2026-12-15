@@ -45,3 +45,8 @@ documented in this file.
   invalid axial geometries and solver configurations fail deterministically
   with `ValueError` instead of dividing by zero or producing negative/NaN
   measures.
+
+### Changed
+- Thrust postprocessing computes the history once using the solver's throat
+  diameters when available. It still reconstructs the throat history for legacy
+  results and integrates impulse in sample order.
