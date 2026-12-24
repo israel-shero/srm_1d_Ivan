@@ -599,6 +599,9 @@ def update_cell_geometry(
     cell_D_bore_init, cell_wall_web,
     cell_segment_type, cell_fmm_idx,
     fmm_offset, fmm_reg_flat, fmm_perim_flat, fmm_port_flat,
+    is_burning=None,
+    use_local_face_pressure=False,
+    preserve_fmm_d_hyd=False,
 ):
     """
     Compute per-cell geometry from the current state.
@@ -679,7 +682,10 @@ def update_cell_geometry(
         # Branch on cell_segment_type:
         #   0 = cylindrical/conical: D_port = D_bore_init + 2·regress (analytic)
         #   1 = FMM: A_port and base_perimeter from FMM table lookup
+        has_fmm_d_hyd = False
+        d_hyd_fmm = Do
         if cell_segment_type[i] == 1 and cell_fmm_idx[i] >= 0:
+            has_fmm_d_hyd = True
             A_port_cell = _fmm_lookup_flat(
                 regress[i], cell_fmm_idx[i], fmm_offset,
                 fmm_port_flat, fmm_reg_flat,
@@ -699,11 +705,15 @@ def update_cell_geometry(
             D = D_eff
             D_port[i] = D
             A_port[i] = A_port_cell
-            # Hydraulic diameter for non-circular port: D_h = 4·A / P_w
+            # Hydraulic diameter for non-circular port: D_h = 4·A / P_w,
+            # bounded above by area-equivalent D_eff during sliver burnout
+            # when burning perimeter vanishes while wetted casing persists.
             if base_perimeter > 1e-10:
-                D_hyd[i] = 4.0 * A_port_cell / base_perimeter
+                d_hyd_raw = 4.0 * A_port_cell / base_perimeter
+                d_hyd_fmm = d_hyd_raw if d_hyd_raw < D_eff else D_eff
             else:
-                D_hyd[i] = Do
+                d_hyd_fmm = D_eff
+            D_hyd[i] = d_hyd_fmm
         else:
             # Cylindrical/conical analytic path
             D = cell_D_bore_init[i] + 2.0 * regress[i]
@@ -784,20 +794,30 @@ def update_cell_geometry(
                 if weight > 0.0:
                     x_sample = min(x_fwd + 0.1 * dx, x_aft - 1e-6)
                     i_sample = max(0, min(N - 1, int(x_sample / dx)))
-                    Do_face = cell_D_outer[i_sample]
+                    face_ignited = True
+                    if is_burning is not None:
+                        face_ignited = bool(is_burning[i_sample])
 
-                    if cell_segment_type[i_sample] == 1 and cell_fmm_idx[i_sample] >= 0:
-                        A_port_face = _fmm_lookup_flat(regress[i_sample], cell_fmm_idx[i_sample], fmm_offset, fmm_port_flat, fmm_reg_flat)
-                    else:
-                        D_face = cell_D_bore_init[i_sample] + 2.0 * regress[i_sample]
-                        D_face = min(D_face, Do_face)
-                        A_port_face = PI / 4.0 * D_face * D_face
+                    if face_ignited:
+                        Do_face = cell_D_outer[i_sample]
 
-                    A_face = PI / 4.0 * Do_face * Do_face - A_port_face
-                    if A_face < 0.0: A_face = 0.0
+                        if cell_segment_type[i_sample] == 1 and cell_fmm_idx[i_sample] >= 0:
+                            A_port_face = _fmm_lookup_flat(regress[i_sample], cell_fmm_idx[i_sample], fmm_offset, fmm_port_flat, fmm_reg_flat)
+                        else:
+                            D_face = cell_D_bore_init[i_sample] + 2.0 * regress[i_sample]
+                            D_face = min(D_face, Do_face)
+                            A_port_face = PI / 4.0 * D_face * D_face
 
-                    r_normal = _saint_robert_local(P[i], tab_min_p, tab_max_p, tab_a, tab_n, n_tabs)
-                    endface_msource[i] += weight * rho_propellant * r_normal * A_face / dx
+                        A_face = PI / 4.0 * Do_face * Do_face - A_port_face
+                        if A_face < 0.0:
+                            A_face = 0.0
+
+                        if use_local_face_pressure:
+                            P_face = P[i_sample] if P[i_sample] > 1e4 else 101325.0
+                        else:
+                            P_face = P[i]
+                        r_normal = _saint_robert_local(P_face, tab_min_p, tab_max_p, tab_a, tab_n, n_tabs)
+                        endface_msource[i] += weight * rho_propellant * r_normal * A_face / dx
 
             if not seg_inhibit_aft[k]:
                 dist_aft = abs(x_aft - x)
@@ -813,20 +833,30 @@ def update_cell_geometry(
                 if weight > 0.0:
                     x_sample = max(x_aft - 0.1 * dx, x_fwd + 1e-6)
                     i_sample = max(0, min(N - 1, int(x_sample / dx)))
-                    Do_face = cell_D_outer[i_sample]
+                    face_ignited = True
+                    if is_burning is not None:
+                        face_ignited = bool(is_burning[i_sample])
 
-                    if cell_segment_type[i_sample] == 1 and cell_fmm_idx[i_sample] >= 0:
-                        A_port_face = _fmm_lookup_flat(regress[i_sample], cell_fmm_idx[i_sample], fmm_offset, fmm_port_flat, fmm_reg_flat)
-                    else:
-                        D_face = cell_D_bore_init[i_sample] + 2.0 * regress[i_sample]
-                        D_face = min(D_face, Do_face)
-                        A_port_face = PI / 4.0 * D_face * D_face
+                    if face_ignited:
+                        Do_face = cell_D_outer[i_sample]
 
-                    A_face = PI / 4.0 * Do_face * Do_face - A_port_face
-                    if A_face < 0.0: A_face = 0.0
+                        if cell_segment_type[i_sample] == 1 and cell_fmm_idx[i_sample] >= 0:
+                            A_port_face = _fmm_lookup_flat(regress[i_sample], cell_fmm_idx[i_sample], fmm_offset, fmm_port_flat, fmm_reg_flat)
+                        else:
+                            D_face = cell_D_bore_init[i_sample] + 2.0 * regress[i_sample]
+                            D_face = min(D_face, Do_face)
+                            A_port_face = PI / 4.0 * D_face * D_face
 
-                    r_normal = _saint_robert_local(P[i], tab_min_p, tab_max_p, tab_a, tab_n, n_tabs)
-                    endface_msource[i] += weight * rho_propellant * r_normal * A_face / dx
+                        A_face = PI / 4.0 * Do_face * Do_face - A_port_face
+                        if A_face < 0.0:
+                            A_face = 0.0
+
+                        if use_local_face_pressure:
+                            P_face = P[i_sample] if P[i_sample] > 1e4 else 101325.0
+                        else:
+                            P_face = P[i]
+                        r_normal = _saint_robert_local(P_face, tab_min_p, tab_max_p, tab_a, tab_n, n_tabs)
+                        endface_msource[i] += weight * rho_propellant * r_normal * A_face / dx
 
         # -----------------------------------------------
         # Volumetric Flow Area Smoothing
@@ -836,14 +866,16 @@ def update_cell_geometry(
             # cell (casting_area uses this cell's local OD, set at loop top).
             A_port[i] = A_port[i] * total_grain_frac + casting_area * (1.0 - total_grain_frac)
             D_port[i] = (4.0 * A_port[i] / PI) ** 0.5
-            D_hyd[i] = D_port[i]
+            if preserve_fmm_d_hyd and has_fmm_d_hyd:
+                d_blend = d_hyd_fmm * total_grain_frac + Do * (1.0 - total_grain_frac)
+                D_hyd[i] = d_blend if d_blend < D_port[i] else D_port[i]
+            else:
+                D_hyd[i] = D_port[i]
         else:
             # Pure Gap Cell
             D_port[i] = Do
             A_port[i] = casting_area
             D_hyd[i] = Do
-
-    return cell_segment_id
 
     return cell_segment_id
 
@@ -954,6 +986,10 @@ def advance_endface_regression(
     seg_fwd_reg, seg_aft_reg, seg_length, seg_x_start,
     seg_inhibit_fwd, seg_inhibit_aft,
     N_seg, P_avg, tab_min_p, tab_max_p, tab_a, tab_n, n_tabs, dt,
+    P_arr=None,
+    is_burning=None,
+    dx=0.0,
+    N=0,
 ):
     """
     Advance end-face regression for all segments.
@@ -982,9 +1018,18 @@ def advance_endface_regression(
         Number of tabs.
     dt : float
         Time step [s].
+    P_arr : ndarray (N,), optional
+        Per-cell pressure array [Pa] when local face pressure sampling is enabled.
+    is_burning : ndarray (N,), bool, optional
+        Per-cell burning mask when end-face ignition gating is enabled.
+    dx : float, optional
+        Cell width [m] for face sample cell lookup.
+    N : int, optional
+        Number of cells for face sample cell lookup.
     """
     r_normal = _saint_robert_local(
         P_avg, tab_min_p, tab_max_p, tab_a, tab_n, n_tabs)
+    use_cell_lookup = (P_arr is not None or is_burning is not None) and dx > 0.0 and N > 0
 
     for k in range(N_seg):
         x_fwd = seg_x_start[k] + seg_fwd_reg[k]
@@ -993,9 +1038,36 @@ def advance_endface_regression(
             continue
 
         if not seg_inhibit_fwd[k]:
-            seg_fwd_reg[k] += r_normal * dt
+            fwd_active = True
+            r_fwd = r_normal
+            if use_cell_lookup:
+                x_sample_fwd = min(x_fwd + 0.1 * dx, x_aft - 1e-6)
+                i_sample_fwd = max(0, min(N - 1, int(x_sample_fwd / dx)))
+                if is_burning is not None and not is_burning[i_sample_fwd]:
+                    fwd_active = False
+                elif P_arr is not None:
+                    P_fwd = P_arr[i_sample_fwd] if P_arr[i_sample_fwd] > 1e4 else 101325.0
+                    r_fwd = _saint_robert_local(
+                        P_fwd, tab_min_p, tab_max_p, tab_a, tab_n, n_tabs
+                    )
+            if fwd_active:
+                seg_fwd_reg[k] += r_fwd * dt
+
         if not seg_inhibit_aft[k]:
-            seg_aft_reg[k] += r_normal * dt
+            aft_active = True
+            r_aft = r_normal
+            if use_cell_lookup:
+                x_sample_aft = max(x_aft - 0.1 * dx, x_fwd + 1e-6)
+                i_sample_aft = max(0, min(N - 1, int(x_sample_aft / dx)))
+                if is_burning is not None and not is_burning[i_sample_aft]:
+                    aft_active = False
+                elif P_arr is not None:
+                    P_aft = P_arr[i_sample_aft] if P_arr[i_sample_aft] > 1e4 else 101325.0
+                    r_aft = _saint_robert_local(
+                        P_aft, tab_min_p, tab_max_p, tab_a, tab_n, n_tabs
+                    )
+            if aft_active:
+                seg_aft_reg[k] += r_aft * dt
 
 
 import warnings
