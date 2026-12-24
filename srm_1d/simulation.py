@@ -189,13 +189,20 @@ def _post_piso_update(
 def _bare_heat_transfer_coeff(
     Re_local, D_hyd, x_from_head, f_local, Pr, k_thermal,
     T_gas, T_wall, kappa,
+    cooling_k1=False,
+    transition_fixed_anchors=False,
+    roughness=0.0,
 ):
     """Gas-side heat-transfer coefficient for unignited Goodman heating."""
     if D_hyd <= 1e-10 or k_thermal <= 0.0:
         return 0.0
+    f_4000 = -1.0
+    if transition_fixed_anchors and 2300.0 < Re_local < 4000.0:
+        f_4000 = haaland_friction(4000.0, roughness, D_hyd)
     Nu = gnielinski_nusselt(
         Re_local, Pr, D_hyd, x_from_head, f_local,
         T_gas, T_wall, kappa,
+        cooling_k1, transition_fixed_anchors, f_4000,
     )
     return Nu * k_thermal / D_hyd
 
@@ -1100,6 +1107,9 @@ def _goodman_ignition_sources_and_mass(
     flame_front_enabled,     # bool — gate ALL surface heating to the front
     ignitable,               # [N] bool — cell exposed (cartridge or behind front)
     topology_code,           # 0=forward_plenum (single-cell DeMar induction exempt)
+    # PHY-02 (#25): pre-ignition Gnielinski cooling K=1 and transition anchors
+    pre_ignition_cooling_k1=False,
+    erosive_transition_fixed_anchors=False,
 ):
     """Goodman surface-temperature ignition and propellant source assembly.
 
@@ -1201,6 +1211,9 @@ def _goodman_ignition_sources_and_mass(
                 h_c = _bare_heat_transfer_coeff(
                     Re[i], D_hyd[i], x_centers[i], f_darcy[i],
                     Pr, k_thermal, T[i], T_surf[i], kappa,
+                    pre_ignition_cooling_k1,
+                    erosive_transition_fixed_anchors,
+                    roughness,
                 )
                 # v0.7.2 Phase B-v2: flame-front augmentation. The
                 # caller pre-fills flame_spread_augment[i] = boost only
@@ -1489,6 +1502,14 @@ def _run_time_loop(
     # --- Issue #42: resumable adaptive-horizon state ---
     loop_state,                   # [_N_LOOP_STATE] float64 scalar loop state
     enable_stall_check,           # bool — graceful abort on failed ignition in adaptive mode
+    # --- Issue #25 (PHY-02): thermal, ignition, end-face, and FMM D_hyd modes ---
+    pre_ignition_cooling_k1=False,
+    post_ignition_cooling_k1=False,
+    erosive_transition_fixed_anchors=False,
+    erosive_use_local_gas_temp=False,
+    endface_require_ignition=False,
+    endface_local_pressure=False,
+    fmm_preserve_hydraulic_diameter=False,
 ):
     """
     The complete simulation time loop, compiled to native code.
@@ -1632,6 +1653,8 @@ def _run_time_loop(
         if cell_wall_web[i] > 1e-9:
             web_total += cell_wall_web[i]
 
+    last_geom_n_ignited = n_ignited
+
     while t < t_max:
         # --- v0.8.0: publish progress + honor cooperative cancel ---
         # Composite, monotonic metric (plain array ops keep the loop nopython):
@@ -1697,33 +1720,84 @@ def _run_time_loop(
         # ============================================
         P_for_endface = P[0] if P[0] > 1e4 else 101325.0
         if not diagnostic_disable_endfaces:
-            advance_endface_regression(
-                seg_fwd_regression, seg_aft_regression,
-                seg_length, seg_x_start,
-                seg_inhibit_fwd, seg_inhibit_aft,
-                N_seg, P_for_endface,
-                tab_min_p, tab_max_p, tab_a, tab_n, n_tabs, dt,
-            )
+            if endface_local_pressure and endface_require_ignition:
+                advance_endface_regression(
+                    seg_fwd_regression, seg_aft_regression,
+                    seg_length, seg_x_start,
+                    seg_inhibit_fwd, seg_inhibit_aft,
+                    N_seg, P_for_endface,
+                    tab_min_p, tab_max_p, tab_a, tab_n, n_tabs, dt,
+                    P, is_burning, dx, N,
+                )
+            elif endface_local_pressure:
+                advance_endface_regression(
+                    seg_fwd_regression, seg_aft_regression,
+                    seg_length, seg_x_start,
+                    seg_inhibit_fwd, seg_inhibit_aft,
+                    N_seg, P_for_endface,
+                    tab_min_p, tab_max_p, tab_a, tab_n, n_tabs, dt,
+                    P, None, dx, N,
+                )
+            elif endface_require_ignition:
+                advance_endface_regression(
+                    seg_fwd_regression, seg_aft_regression,
+                    seg_length, seg_x_start,
+                    seg_inhibit_fwd, seg_inhibit_aft,
+                    N_seg, P_for_endface,
+                    tab_min_p, tab_max_p, tab_a, tab_n, n_tabs, dt,
+                    None, is_burning, dx, N,
+                )
+            else:
+                advance_endface_regression(
+                    seg_fwd_regression, seg_aft_regression,
+                    seg_length, seg_x_start,
+                    seg_inhibit_fwd, seg_inhibit_aft,
+                    N_seg, P_for_endface,
+                    tab_min_p, tab_max_p, tab_a, tab_n, n_tabs, dt,
+                )
 
         advance_bore_regression(
             regress, r_total, dt, N,
             cell_wall_web, cell_segment_id,
         )
 
-        if step % geometry_update_interval == 0:
-            update_cell_geometry(
-                regress, D_port, x_centers, dx, N, N_seg, cell_D_outer,
-                seg_x_start, seg_length,
-                seg_fwd_regression, seg_aft_regression,
-                seg_inhibit_fwd, seg_inhibit_aft,
-                cell_segment_id,
-                P, rho_propellant,
-                tab_min_p, tab_max_p, tab_a, tab_n, n_tabs,
-                A_port, C_burn, D_hyd, is_grain, endface_msource,
-                cell_D_bore_init, cell_wall_web,
-                cell_segment_type, cell_fmm_idx,
-                fmm_offset, fmm_reg_flat, fmm_perim_flat, fmm_port_flat,
-            )
+        need_geom_update = (step % geometry_update_interval == 0) or (
+            endface_require_ignition and n_ignited != last_geom_n_ignited
+        )
+        if need_geom_update:
+            if endface_require_ignition:
+                update_cell_geometry(
+                    regress, D_port, x_centers, dx, N, N_seg, cell_D_outer,
+                    seg_x_start, seg_length,
+                    seg_fwd_regression, seg_aft_regression,
+                    seg_inhibit_fwd, seg_inhibit_aft,
+                    cell_segment_id,
+                    P, rho_propellant,
+                    tab_min_p, tab_max_p, tab_a, tab_n, n_tabs,
+                    A_port, C_burn, D_hyd, is_grain, endface_msource,
+                    cell_D_bore_init, cell_wall_web,
+                    cell_segment_type, cell_fmm_idx,
+                    fmm_offset, fmm_reg_flat, fmm_perim_flat, fmm_port_flat,
+                    is_burning, endface_local_pressure,
+                    fmm_preserve_hydraulic_diameter,
+                )
+            else:
+                update_cell_geometry(
+                    regress, D_port, x_centers, dx, N, N_seg, cell_D_outer,
+                    seg_x_start, seg_length,
+                    seg_fwd_regression, seg_aft_regression,
+                    seg_inhibit_fwd, seg_inhibit_aft,
+                    cell_segment_id,
+                    P, rho_propellant,
+                    tab_min_p, tab_max_p, tab_a, tab_n, n_tabs,
+                    A_port, C_burn, D_hyd, is_grain, endface_msource,
+                    cell_D_bore_init, cell_wall_web,
+                    cell_segment_type, cell_fmm_idx,
+                    fmm_offset, fmm_reg_flat, fmm_perim_flat, fmm_port_flat,
+                    None, endface_local_pressure,
+                    fmm_preserve_hydraulic_diameter,
+                )
+            last_geom_n_ignited = n_ignited
             if diagnostic_disable_endfaces:
                 for i in range(N):
                     endface_msource[i] = 0.0
@@ -1732,14 +1806,28 @@ def _run_time_loop(
         # STEP 2: BURN RATES
         # ============================================
         if step % burn_update_interval == 0:
-            r_total_new, r_erosive_new = compute_burn_rates(
-                P, Re, D_hyd, x_centers, is_burning, roughness,
-                Pr, k_thermal, Cp_gas,
-                T_flame, T_surface,
-                rho_propellant, Cps, T_initial,
-                tab_min_p, tab_max_p, tab_a, tab_n, n_tabs,
-                kappa, N,
-            )
+            if erosive_use_local_gas_temp:
+                r_total_new, r_erosive_new = compute_burn_rates(
+                    P, Re, D_hyd, x_centers, is_burning, roughness,
+                    Pr, k_thermal, Cp_gas,
+                    T_flame, T_surface,
+                    rho_propellant, Cps, T_initial,
+                    tab_min_p, tab_max_p, tab_a, tab_n, n_tabs,
+                    kappa, N,
+                    T, post_ignition_cooling_k1,
+                    erosive_transition_fixed_anchors,
+                )
+            else:
+                r_total_new, r_erosive_new = compute_burn_rates(
+                    P, Re, D_hyd, x_centers, is_burning, roughness,
+                    Pr, k_thermal, Cp_gas,
+                    T_flame, T_surface,
+                    rho_propellant, Cps, T_initial,
+                    tab_min_p, tab_max_p, tab_a, tab_n, n_tabs,
+                    kappa, N,
+                    None, post_ignition_cooling_k1,
+                    erosive_transition_fixed_anchors,
+                )
             for i in range(N):
                 if diagnostic_disable_erosive:
                     r_normal = r_total_new[i] - r_erosive_new[i]
@@ -1750,14 +1838,18 @@ def _run_time_loop(
                 else:
                     r_total[i] = r_total_new[i]
                     r_erosive[i] = r_erosive_new[i]
-            # v0.7.4 Phase Z: snapshot the quasi-steady targets for the
-            # relaxation. Refreshed on each burn-rate update and held
-            # constant between updates (same cadence the baseline already
-            # holds r_total between updates).
-            if zn_enabled:
+            # v0.7.4 Phase Z & PHY-02 (#25): snapshot the quasi-steady targets
+            # for Z-N relaxation or tau_establishment ramp. Refreshed on each
+            # burn-rate update and held constant between updates so per-step
+            # in-place scaling by phi_est does not compound across substeps.
+            if zn_enabled or tau_establishment > 0.0:
                 for i in range(N):
                     r_qs_persist[i] = r_total[i]
                     r_ero_qs_persist[i] = r_erosive[i]
+        elif (not zn_enabled) and tau_establishment > 0.0:
+            for i in range(N):
+                r_total[i] = r_qs_persist[i]
+                r_erosive[i] = r_ero_qs_persist[i]
 
         # v0.7.4 Phase Z: relax the dynamic burn rate toward the quasi-steady
         # target EVERY step (dt-accurate), then overwrite r_total / r_erosive
@@ -1942,6 +2034,8 @@ def _run_time_loop(
             pyrogen_heat_flux_arr,
             # v0.7.4 Phase F: flame-spread front exposure gate
             flame_front_enabled, ignitable, topology_code,
+            # PHY-02 (#25): pre-ignition Gnielinski cooling K=1 and transition anchors
+            pre_ignition_cooling_k1, erosive_transition_fixed_anchors,
         )
 
         # v0.7.1 Phase 3.5: pyrogen mass injection uses pyrogen Cp for the
@@ -2550,6 +2644,14 @@ def run_simulation(
     auto_extend=None,
     extension_factor=2.0,
     max_extensions=10,
+    # --- Issue #25 (PHY-02): thermal, ignition, end-face, and FMM D_hyd modes ---
+    pre_ignition_cooling_k1=False,
+    post_ignition_cooling_k1=False,
+    erosive_transition_fixed_anchors=False,
+    erosive_use_local_gas_temp=False,
+    endface_require_ignition=False,
+    endface_local_pressure=False,
+    fmm_preserve_hydraulic_diameter=False,
 ):
     """
     Run a complete transient simulation.
@@ -2806,14 +2908,21 @@ def run_simulation(
     is_grain = np.zeros(N, dtype=np.bool_)
     endface_msource = np.zeros(N)
 
+    # Ignition state (allocated before initial geometry so endface_require_ignition
+    # can gate t=0 end-face mass sources cleanly).
+    is_burning = np.zeros(N, dtype=np.bool_)
+    has_ignited = np.zeros(N, dtype=np.bool_)
+    ignition_time = np.full(N, 1e10)
+
     # Initialize geometry
+    P_geom_init = np.full(N, P_ambient) if endface_local_pressure else np.full(N, 1e6)
     update_cell_geometry(
         regress, D_port, x_centers, dx, N, ga['N_seg'], ga['cell_D_outer'],
         ga['seg_x_start'], ga['seg_length'],
         ga['seg_fwd_regression'], ga['seg_aft_regression'],
         ga['seg_inhibit_fwd'], ga['seg_inhibit_aft'],
         ga['cell_segment_id'],
-        np.full(N, 1e6),
+        P_geom_init,
         propellant.rho_propellant,
         tab_min_p, tab_max_p, tab_a, tab_n, n_tabs,
         A_port, C_burn, D_hyd, is_grain, endface_msource,
@@ -2821,6 +2930,9 @@ def run_simulation(
         ga['cell_segment_type'], ga['cell_fmm_idx'],
         ga['fmm_offset'], ga['fmm_reg_flat'],
         ga['fmm_perim_flat'], ga['fmm_port_flat'],
+        is_burning if endface_require_ignition else None,
+        bool(endface_local_pressure),
+        bool(fmm_preserve_hydraulic_diameter),
     )
 
     # Flow state
@@ -2877,11 +2989,6 @@ def run_simulation(
     mach_limit_duration_s = np.zeros(max(N - 1, 0))
     mach_limit_first_time_s = np.full(max(N - 1, 0), -1.0)
     mach_limit_last_time_s = np.full(max(N - 1, 0), -1.0)
-
-    # Ignition state
-    is_burning = np.zeros(N, dtype=np.bool_)
-    has_ignited = np.zeros(N, dtype=np.bool_)
-    ignition_time = np.full(N, 1e10)
 
     # Burn rates
     r_total = np.zeros(N)
@@ -3195,6 +3302,14 @@ def run_simulation(
             # Issue #42: resumable loop state & adaptive stall guard
             loop_state,
             bool(auto_extend_active),
+            # Issue #25 (PHY-02): thermal, ignition, end-face, and FMM D_hyd modes
+            bool(pre_ignition_cooling_k1),
+            bool(post_ignition_cooling_k1),
+            bool(erosive_transition_fixed_anchors),
+            bool(erosive_use_local_gas_temp),
+            bool(endface_require_ignition),
+            bool(endface_local_pressure),
+            bool(fmm_preserve_hydraulic_diameter),
         )
 
     while True:
@@ -3536,6 +3651,13 @@ def run_simulation(
         'radiation_emissivity': float(propellant.radiation_emissivity),
         'active_radiation_emissivity': float(active_radiation_emissivity),
         'tau_establishment': float(tau_establishment),
+        'pre_ignition_cooling_k1': bool(pre_ignition_cooling_k1),
+        'post_ignition_cooling_k1': bool(post_ignition_cooling_k1),
+        'erosive_transition_fixed_anchors': bool(erosive_transition_fixed_anchors),
+        'erosive_use_local_gas_temp': bool(erosive_use_local_gas_temp),
+        'endface_require_ignition': bool(endface_require_ignition),
+        'endface_local_pressure': bool(endface_local_pressure),
+        'fmm_preserve_hydraulic_diameter': bool(fmm_preserve_hydraulic_diameter),
         'energy_residual_convention': (
             'gas_sensible_dE_dt - convective_scalar_flux_power - '
             'thermal_source_power - clipping_correction_power; '

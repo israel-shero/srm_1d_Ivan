@@ -151,9 +151,14 @@ def haaland_friction(Re, roughness, D):
 # ================================================================
 
 @njit(cache=True, fastmath=True)
-def gnielinski_nusselt(Re, Pr, D, L, f, T_gas, T_surface, kappa):
+def gnielinski_nusselt(
+    Re, Pr, D, L, f, T_gas, T_surface, kappa,
+    cooling_k1=False,
+    transition_fixed_anchors=False,
+    f_turb_4000=-1.0,
+):
     """
-    Nusselt number from the Gnielinski (2013) correlation.
+    Nusselt number from the Gnielinski (2013) / Ma et al. (2020) correlation.
 
     Computes the convective heat transfer coefficient (as a Nusselt
     number) for internal pipe flow. The Nusselt number relates the
@@ -180,14 +185,28 @@ def gnielinski_nusselt(Re, Pr, D, L, f, T_gas, T_surface, kappa):
     f : float
         Darcy friction factor from haaland_friction [-].
     T_gas : float
-        Core gas temperature [K] (= flame temperature).
+        Core gas temperature [K] (= flame or local gas temperature).
     T_surface : float
         Propellant surface temperature [K].
     kappa : float
-        Temperature-ratio exponent for the gas-heating correction.
-        Gnielinski recommends κ = 0.45 for gases being heated
-        (the wall is cooler than the gas). This accounts for the
-        variation of gas properties across the thermal boundary layer.
+        Temperature-ratio exponent for variable-property correction.
+        Gnielinski (1976, 2013) specifies K = (T_b/T_w)^0.45 for gas
+        heating (T_b < T_w => K < 1) and K = 1 for gas cooling
+        (T_b > T_w, hot gas heating a cooler wall), whereas Ma et al.
+        (2020) Eq. 9 writes (T_g/T_s)^kappa directly (giving K > 1 for
+        hot combustion gas). Default ``cooling_k1=False`` preserves the
+        Ma Eq. 9 / v0.7.5-calibrated form; ``cooling_k1=True`` enforces
+        Gnielinski's gas-cooling K = 1 when T_gas >= T_surface.
+    cooling_k1 : bool, optional
+        If True, clamp K = 1.0 when T_gas >= T_surface (hot gas cooling
+        against a cooler wall per Gnielinski 1976/2013). Default False.
+    transition_fixed_anchors : bool, optional
+        If True, blend Nu_lam(Re=2300) and Nu_turb(Re=4000) across
+        2300 < Re < 4000 per Ma Eq. 10 / Gnielinski (2013) rather than
+        evaluating both correlations at the local Re. Default False.
+    f_turb_4000 : float, optional
+        Turbulent Darcy friction factor at Re = 4000 for fixed-anchor
+        transition blending. If <= 0, falls back to ``f``.
 
     Returns
     -------
@@ -200,21 +219,22 @@ def gnielinski_nusselt(Re, Pr, D, L, f, T_gas, T_surface, kappa):
     -----
     Three regimes:
 
-    Laminar (Re < 2300) — Ma Eq. 8:
+    Laminar (Re <= 2300) — Ma Eq. 8:
         Composite of three asymptotic Nusselt contributions:
         Nu₁ = 3.66 (fully developed)
         Nu₂ = 1.615·(Re·Pr·D/L)^(1/3) (thermally developing)
         Nu₃ = f(Pr)·(Re·Pr·D/L)^(1/2) (simultaneously developing)
         Combined: Nu_lam = (Nu₁³ + 0.7³ + (Nu₂-0.7)³ + Nu₃³)^(1/3)
 
-    Turbulent (Re > 4000) — Ma Eq. 9:
+    Turbulent (Re >= 4000) — Ma Eq. 9:
         Modified Petukhov-Kirillov with Gnielinski's correction:
         Nu_turb = (f/8)·(Re-1000)·Pr / (1 + 12.7·√(f/8)·(Pr^(2/3)-1))
-                  · (1 + (D/L)^(2/3)) · (T_gas/T_surface)^κ
+                  · (1 + (D/L)^(2/3)) · K
 
     Transition (2300 < Re < 4000) — Ma Eq. 10:
-        Linear blend: Nu = (1-γ)·Nu_lam + γ·Nu_turb
-        where γ = (Re - 2300) / 1700.
+        Linear blend with γ = (Re - 2300) / 1700. When
+        ``transition_fixed_anchors=True``, blends Nu_lam(2300) and
+        Nu_turb(4000); otherwise blends local-Re evaluations.
 
     References
     ----------
@@ -223,6 +243,58 @@ def gnielinski_nusselt(Re, Pr, D, L, f, T_gas, T_surface, kappa):
     """
     Re = max(Re, 1.0)
     L = max(L, D)
+
+    if kappa > 0.0:
+        if cooling_k1 and T_gas >= T_surface:
+            K = 1.0
+        elif T_gas > 0.0:
+            K = (T_gas / max(T_surface, 1.0)) ** kappa
+        else:
+            K = 0.0
+    else:
+        K = 1.0
+
+    entrance = 1.0 + (D / L) ** (2.0 / 3.0)
+
+    if transition_fixed_anchors:
+        if Re <= 2300.0:
+            Re_Pr_D_L = Re * Pr * D / L
+            Nu1 = 3.66
+            Nu2 = 1.615 * Re_Pr_D_L ** (1.0 / 3.0)
+            Nu3 = (2.0 / (1.0 + 22.0 * Pr)) ** (1.0 / 6.0) * Re_Pr_D_L ** 0.5
+            Nu2_term = max(Nu2 - 0.7, 0.0)
+            Nu_lam = (Nu1**3 + 0.7**3 + Nu2_term**3 + Nu3**3) ** (1.0 / 3.0)
+            return max(Nu_lam, 3.66)
+        if Re >= 4000.0:
+            f8 = f / 8.0
+            num = f8 * (Re - 1000.0) * Pr
+            den = 1.0 + 12.7 * np.sqrt(f8) * (Pr ** (2.0 / 3.0) - 1.0)
+            Nu_turb = max(num / max(den, 1e-10), 0.0) * entrance * K
+            return max(Nu_turb, 3.66)
+
+        Re_Pr_D_L_2300 = 2300.0 * Pr * D / L
+        Nu1 = 3.66
+        Nu2_2300 = 1.615 * Re_Pr_D_L_2300 ** (1.0 / 3.0)
+        Nu3_2300 = (
+            (2.0 / (1.0 + 22.0 * Pr)) ** (1.0 / 6.0)
+            * Re_Pr_D_L_2300 ** 0.5
+        )
+        Nu2_term_2300 = max(Nu2_2300 - 0.7, 0.0)
+        Nu_lam_2300 = (
+            Nu1**3 + 0.7**3 + Nu2_term_2300**3 + Nu3_2300**3
+        ) ** (1.0 / 3.0)
+
+        f_anchor = f_turb_4000 if f_turb_4000 > 0.0 else f
+        f8_4000 = f_anchor / 8.0
+        num_4000 = f8_4000 * (4000.0 - 1000.0) * Pr
+        den_4000 = 1.0 + 12.7 * np.sqrt(f8_4000) * (Pr ** (2.0 / 3.0) - 1.0)
+        Nu_turb_4000 = (
+            max(num_4000 / max(den_4000, 1e-10), 0.0) * entrance * K
+        )
+
+        gamma_t = (Re - 2300.0) / 1700.0
+        Nu = (1.0 - gamma_t) * Nu_lam_2300 + gamma_t * Nu_turb_4000
+        return max(Nu, 3.66)
 
     Re_Pr_D_L = Re * Pr * D / L
 
@@ -234,11 +306,6 @@ def gnielinski_nusselt(Re, Pr, D, L, f, T_gas, T_surface, kappa):
     Nu_lam = (Nu1**3 + 0.7**3 + Nu2_term**3 + Nu3**3) ** (1.0 / 3.0)
 
     # Turbulent (Eq. 9)
-    if kappa > 0.0:
-        K = (T_gas / max(T_surface, 1.0)) ** kappa
-    else:
-        K = 1.0
-    entrance = 1.0 + (D / L) ** (2.0 / 3.0)
     f8 = f / 8.0
     num = f8 * (Re - 1000.0) * Pr
     den = 1.0 + 12.7 * np.sqrt(f8) * (Pr ** (2.0 / 3.0) - 1.0)
@@ -359,6 +426,8 @@ def burn_rate_cell(
     rho_p, Cps, T_initial,
     tab_min_p, tab_max_p, tab_a, tab_n, n_tabs,
     kappa,
+    cooling_k1=False,
+    transition_fixed_anchors=False,
 ):
     """
     Compute total burn rate at a single cell using bisection.
@@ -442,13 +511,21 @@ def burn_rate_cell(
         return r0, 0.0
     if D_hyd <= 0.0:
         return r0, 0.0
+    if T_flame <= T_surface:
+        return r0, 0.0
 
     # Friction factor
     f = haaland_friction(Re_local, roughness, D_hyd)
+    f_4000 = -1.0
+    if transition_fixed_anchors and 2300.0 < Re_local < 4000.0:
+        f_4000 = haaland_friction(4000.0, roughness, D_hyd)
 
     # Nusselt number without transpiration
-    Nu = gnielinski_nusselt(Re_local, Pr, D_hyd, x_from_head,
-                             f, T_flame, T_surface, kappa)
+    Nu = gnielinski_nusselt(
+        Re_local, Pr, D_hyd, x_from_head,
+        f, T_flame, T_surface, kappa,
+        cooling_k1, transition_fixed_anchors, f_4000,
+    )
 
     # Heat transfer coefficient without transpiration
     h0 = Nu * k_thermal / D_hyd
@@ -529,6 +606,9 @@ def compute_burn_rates(
     rho_p, Cps, T_initial,
     tab_min_p, tab_max_p, tab_a, tab_n, n_tabs,
     kappa, N,
+    T_gas_arr=None,
+    cooling_k1=False,
+    transition_fixed_anchors=False,
 ):
     """
     Compute burn rates for all cells in the domain.
@@ -586,11 +666,12 @@ def compute_burn_rates(
     r_erosive = np.zeros(N)
     for i in range(N):
         if is_burning[i]:
+            T_driver = T_flame if T_gas_arr is None else T_gas_arr[i]
             r_total[i], r_erosive[i] = burn_rate_cell(
                 P[i], Re[i], D_hyd[i], x_centers[i], roughness,
-                Pr, k_thermal, Cp_gas, T_flame, T_surface,
+                Pr, k_thermal, Cp_gas, T_driver, T_surface,
                 rho_p, Cps, T_initial,
                 tab_min_p, tab_max_p, tab_a, tab_n, n_tabs,
-                kappa,
+                kappa, cooling_k1, transition_fixed_anchors,
             )
     return r_total, r_erosive

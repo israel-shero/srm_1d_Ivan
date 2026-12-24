@@ -6,6 +6,23 @@ documented in this file.
 ## [Unreleased]
 
 ### Added
+- **PHY-02 (#25) thermal, ignition, end-face, FMM hydraulic diameter, and erosive verification matrix**:
+  - Added backward-compatible verification switches (default `False` to preserve
+    `v0.7.5` calibrated baseline while `#7` fit/holdout gating remains active)
+    in `run_simulation` and `result['summary']`: `pre_ignition_cooling_k1`,
+    `post_ignition_cooling_k1`, `erosive_transition_fixed_anchors`,
+    `erosive_use_local_gas_temp`, `endface_require_ignition`,
+    `endface_local_pressure`, and `fmm_preserve_hydraulic_diameter`.
+  - Added `cooling_k1`, `transition_fixed_anchors`, `f_turb_4000`, and per-cell
+    `T_gas_arr` support across `gnielinski_nusselt`, `burn_rate_cell`, and
+    `compute_burn_rates`, plus a cold-gas guard (`T_flame <= T_surface` returns
+    `(r0, 0.0)`) preventing negative erosive burn rates or bracket inversion.
+  - Added optional local ignition gating and local face pressure sampling in
+    `update_cell_geometry` and `advance_endface_regression`, plus sliver-bounded
+    FMM hydraulic diameter preservation (`min(4 * A_port / P_base, D_eff)`).
+  - Added verification report `docs/PHY02_VERIFICATION_MATRIX.md` and regression
+    suite `tests/test_phy02_verification_matrix.py` linking `#2`, `#7`, `#9`,
+    and `#24`.
 - **Issue #42 adaptive simulation termination**:
   - Added physics-based initial duration estimator `estimate_simulation_duration`
     (0-D equilibrium internal ballistics + blowdown margin) exported from
@@ -50,3 +67,11 @@ documented in this file.
 - Thrust postprocessing computes the history once using the solver's throat
   diameters when available. It still reconstructs the throat history for legacy
   results and integrates impulse in sample order.
+
+### Fixed
+- Fixed `tau_establishment > 0` sub-stepping cadence compounding in
+  `_run_time_loop`: quasi-steady burn rates (`r_qs_persist`, `r_ero_qs_persist`)
+  are now snapshotted on `burn_update_interval` ticks so held substeps evaluate
+  `r_qs * phi_est(t)` instead of repeatedly multiplying `r_total *= phi_est`
+  (`phi_est ** burn_update_interval`, which previously suppressed 10 ms startup
+  pressure by ~85% at `burn_update_interval=21`).
